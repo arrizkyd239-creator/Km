@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Efek Tangan - Fitur 3</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#080b12;color:white;font-family:system-ui,Arial;display:flex;min-height:100vh;flex-direction:column}
+header{padding:12px 16px;text-align:center;font-weight:700}#stage{position:relative;width:100%;max-width:900px;margin:auto;aspect-ratio:9/16;background:#111;overflow:hidden}
+video,canvas{position:absolute;width:100%;height:100%;inset:0;object-fit:cover;transform:scaleX(-1)}
+#fx{pointer-events:none}#controls{display:flex;gap:10px;justify-content:center;padding:14px;flex-wrap:wrap}
+button{border:0;border-radius:12px;padding:12px 18px;font-size:16px;font-weight:700;background:#20dfad;color:#04120f}
+#status{text-align:center;font-size:13px;color:#c8d2df;padding:0 12px 14px}
+</style>
+</head>
+<body>
+<header>3 GESTUR — HUJAN PETIR • HUJAN CINTA • LASER</header>
+<div id="stage"><video id="cam" playsinline autoplay muted></video><canvas id="fx"></canvas></div>
+<div id="controls"><button id="start">Mulai kamera</button><button id="switch">Ganti kamera</button>
+<button id="testRain">Tes hujan</button><button id="testHeart">Tes cinta</button><button id="testLaser">Tes laser</button></div>
+<div id="status">Tekan “Mulai kamera”, lalu bentuk gestur tangan. Efek bertahan 6 detik saat tangan tidak terdeteksi.</div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/selfie_segmentation.js"></script>
+<script>
+const video=document.getElementById('cam'),canvas=document.getElementById('fx'),ctx=canvas.getContext('2d');
+const statusEl=document.getElementById('status');
+let stream=null,facing='user',hands=null,segmenter=null,busy=false,running=false;
+let effect='',until=0,lastHands=[],segMask=null,lastTrigger=0,segReady=false;
+function resize(){const r=document.getElementById('stage').getBoundingClientRect();canvas.width=Math.round(r.width*devicePixelRatio);canvas.height=Math.round(r.height*devicePixelRatio)}
+addEventListener('resize',resize);resize();
+function xy(p){return {x:p.x*canvas.width,y:p.y*canvas.height}}
+function dist(a,b){return Math.hypot(a.x-b.x,a.y-b.y)}
+function fingerUp(h,tip,pip){return h[tip].y < h[pip].y-.015}
+function fist(h){
+ const palm=h[9],tips=[8,12,16,20];
+ return tips.filter(i=>dist(h[i],palm)<.19).length>=3;
+}
+function thumbDown(h){
+ const down=h[4].y>h[2].y+.035;
+ const others=[8,12,16,20].filter(i=>dist(h[i],h[9])<.20).length>=3;
+ return down&&others;
+}
+function horns(h){
+ return fingerUp(h,8,6)&&fingerUp(h,20,18)&&!fingerUp(h,12,10)&&!fingerUp(h,16,14);
+}
+function heartHands(arr){
+ if(arr.length<2)return false;
+ const a=arr[0],b=arr[1];
+ const indexClose=dist(a[8],b[8])<.34;
+ const thumbClose=dist(a[4],b[4])<.38;
+ return indexClose&&thumbClose;
+}
+function detect(arr){
+ if(arr.length>=2&&arr.filter(fist).length===2&&arr.filter(thumbDown).length>=1)return 'rain';
+ if(heartHands(arr))return 'heart';
+ if(arr.some(horns))return 'laser';
+ return '';
+}
+function activate(type,manual=false){
+ effect=type;until=Date.now()+6000;lastTrigger=Date.now();
+ statusEl.textContent=type==='rain'?'👎👎 Hujan + petir aktif':type==='heart'?'🫶 Hujan cinta aktif':'🤟🤟 Laser aktif — 6 detik';
+}
+function drawRain(t){
+ const w=canvas.width,h=canvas.height;ctx.save();
+ ctx.strokeStyle='rgba(170,220,255,.95)';ctx.lineWidth=2*devicePixelRatio;
+ for(let i=0;i<145;i++){let x=(i*97+t*.22*devicePixelRatio)%w,y=(i*173+t*.8*devicePixelRatio)%h;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-9*devicePixelRatio,y+27*devicePixelRatio);ctx.stroke()}
+ if(Math.sin(t*.018)>.965){ctx.fillStyle='rgba(230,245,255,.5)';ctx.fillRect(0,0,w,h);ctx.fillStyle='#fff36a';ctx.font=`${54*devicePixelRatio}px sans-serif`;ctx.fillText('⚡',w*.7,h*.25)}
+ ctx.restore();
+}
+function drawHeart(t){
+ const w=canvas.width,h=canvas.height;ctx.save();ctx.textAlign='center';ctx.shadowColor='#ff3e9c';ctx.shadowBlur=22*devicePixelRatio;
+ for(let i=0;i<36;i++){let x=(i*137+t*.025*devicePixelRatio)%w,y=(h-(i*89+t*.12*devicePixelRatio)%h);ctx.font=`${(22+i%3*12)*devicePixelRatio}px sans-serif`;ctx.fillStyle=i%2?'#ff65ad':'#ffb6d7';ctx.fillText('♥',x,y)}
+ ctx.restore();
+}
+function drawLaser(){
+ ctx.save();ctx.lineCap='round';ctx.lineJoin='round';
+ for(const hand of lastHands){
+  const ids=[4,8,12,16,20,0,5,9,13,17],pts=ids.map(i=>xy(hand[i]));
+  ctx.shadowBlur=22*devicePixelRatio;ctx.shadowColor='#40ffd1';ctx.strokeStyle='#50ffd5';ctx.lineWidth=3*devicePixelRatio;
+  ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);for(let i=1;i<5;i++)ctx.lineTo(pts[i].x,pts[i].y);ctx.closePath();ctx.stroke();
+  ctx.strokeStyle='#fff06a';ctx.shadowColor='#fff06a';ctx.lineWidth=2*devicePixelRatio;
+  for(let i=0;i<5;i++){ctx.beginPath();ctx.moveTo(pts[i].x,pts[i].y);ctx.lineTo(pts[5+i].x,pts[5+i].y);ctx.stroke()}
+  [4,8,12,16,20].forEach(i=>{let q=xy(hand[i]);ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(q.x,q.y,4*devicePixelRatio,0,Math.PI*2);ctx.fill()});
+ }
+ ctx.restore();
+}
+function render(){
+ if(!running)return;
+ const w=canvas.width,h=canvas.height,t=Date.now();
+ ctx.clearRect(0,0,w,h);
+ const remaining=until-t;
+ if(effect&&remaining>0){
+  ctx.save();ctx.globalAlpha=remaining<700?remaining/700:1;
+  if(effect==='rain')drawRain(t);if(effect==='heart')drawHeart(t);if(effect==='laser')drawLaser();
+  // Cut the person out of the effect layer so the effect sits behind them.
+  if(segMask){ctx.globalCompositeOperation='destination-out';ctx.drawImage(segMask,0,0,w,h)}
+  ctx.restore();
+ }else if(effect){effect='';statusEl.textContent='Efek selesai. Tunjukkan gestur lagi.'}
+ requestAnimationFrame(render);
+}
+async function start(){
+ try{
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});
+  video.srcObject=stream;await video.play();resize();
+  if(!hands){
+   hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+   hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.48,minTrackingConfidence:.48});
+   hands.onResults(r=>{
+    const arr=r.multiHandLandmarks||[];
+    if(arr.length){lastHands=arr;const found=detect(arr);if(found)activate(found)}
+   });
+   segmenter=new SelfieSegmentation({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${f}`});
+   segmenter.setOptions({modelSelection:1});
+   segmenter.onResults(r=>{segMask=r.segmentationMask;segReady=true});
+  }
+  running=true;requestAnimationFrame(render);
+  statusEl.textContent='Kamera aktif. Gestur 👎👎 / 🫶 / 🤟🤟';
+  async function loop(){if(!running)return;if(!busy){busy=true;try{await hands.send({image:video});await segmenter.send({image:video})}catch(e){statusEl.textContent='Gagal memproses kamera. Muat ulang halaman dan coba lagi.'}busy=false}requestAnimationFrame(loop)}
+  loop();
+ }catch(e){statusEl.textContent='Kamera tidak bisa dibuka. Izinkan akses kamera di browser.'}
+}
+document.getElementById('start').onclick=start;
+document.getElementById('switch').onclick=()=>{facing=facing==='user'?'environment':'user';if(stream)start()};
+document.getElementById('testRain').onclick=()=>activate('rain',true);
+document.getElementById('testHeart').onclick=()=>activate('heart',true);
+document.getElementById('testLaser').onclick=()=>activate('laser',true);
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/selfie_segmentation.js"></script>
+<script>
+const video=document.getElementById('cam'),canvas=document.getElementById('fx'),ctx=canvas.getContext('2d');
+const statusEl=document.getElementById('status');let stream=null,facing='user',hands,segmenter,busy=false,running=false;
+let currentEffect='',effectUntil=0,lastHands=[],mask=null,lastClassAt=0;
+function resize(){const r=document.getElementById('stage').getBoundingClientRect();canvas.width=Math.round(r.width*devicePixelRatio);canvas.height=Math.round(r.height*devicePixelRatio)}
+addEventListener('resize',resize);resize();
+const xy=(p)=>({x:p.x*canvas.width,y:p.y*canvas.height});
+function extended(lm,tip,pip){return lm[tip].y<lm[pip].y}
+function classify(a){
+ if(!a||!a.length)return '';
+ const h=a[0],idx=extended(h,8,6),mid=extended(h,12,10),ring=extended(h,16,14),pinky=extended(h,20,18);
+ const thumb=Math.abs(h[4].x-h[2].x)>.08;
+ // ILY / horns-like 🤟: index and pinky up, middle and ring down, thumb out
+ if(idx&&pinky&&!mid&&!ring&&thumb)return 'laser';
+ // thumbs-down: thumb points down while other fingers are folded
+ if(h[4].y>h[3].y&& !idx&&!mid&&!ring&&!pinky)return 'storm';
+ return '';
+}
+function chooseEffect(arr){
+ if(arr.length>=2){
+  const a=arr[0],b=arr[1],d=Math.hypot(a[8].x-b[8].x,a[8].y-b[8].y);
+  // hands brought together in front of chest -> heart effect
+  if(d<.22)return 'heart';
+ }
+ const types=arr.map(classify);
+ if(types.filter(x=>x==='storm').length>=2)return 'storm';
+ if(types.includes('laser'))return 'laser';
+ return '';
+}
+function drawRain(t){
+ const w=canvas.width,h=canvas.height;ctx.save();ctx.strokeStyle='rgba(155,210,255,.8)';ctx.lineWidth=1.5;
+ for(let i=0;i<100;i++){let x=(i*97+t*.23)%w,y=(i*173+t*.9)%h;ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-8,y+24);ctx.stroke()}
+ ctx.restore();
+ if(Math.sin(t*.025)>.94){ctx.fillStyle='rgba(220,240,255,.24)';ctx.fillRect(0,0,w,h)}
+}
+function drawHearts(t){
+ const w=canvas.width,h=canvas.height;ctx.save();ctx.textAlign='center';ctx.shadowColor='#ff4b9a';ctx.shadowBlur=18;
+ for(let i=0;i<24;i++){let x=(i*137+t*.025)%w,y=(h-(i*89+t*.12)%h);ctx.font=`${18+(i%3)*10}px sans-serif`;ctx.fillStyle=i%2?'#ff76b7':'#ffb2d4';ctx.fillText('♥',x,y)}
+ ctx.restore();
+}
+function drawLaser(arr){
+ ctx.save();ctx.lineCap='round';ctx.lineJoin='round';
+ for(const hand of arr){const ids=[4,8,12,16,20,0,5,9,13,17],pts=ids.map(i=>xy(hand[i]));
+ ctx.shadowBlur=20;ctx.shadowColor='#42ffd0';ctx.strokeStyle='#54ffd4';ctx.lineWidth=3;
+ ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);for(let i=1;i<5;i++)ctx.lineTo(pts[i].x,pts[i].y);ctx.closePath();ctx.stroke();
+ ctx.strokeStyle='#ffe85a';ctx.shadowColor='#ffe85a';ctx.lineWidth=2;
+ for(let i=0;i<5;i++){ctx.beginPath();ctx.moveTo(pts[i].x,pts[i].y);ctx.lineTo(pts[5+i].x,pts[5+i].y);ctx.stroke()}
+ }ctx.restore();
+}
+function render(){
+ if(!running)return;const w=canvas.width,h=canvas.height,t=Date.now();
+ ctx.clearRect(0,0,w,h);
+ const age=effectUntil-t,alpha=age<800?Math.max(0,age/800):1;
+ if(currentEffect&&age>0){
+  ctx.save();ctx.globalAlpha=alpha;
+  if(currentEffect==='storm')drawRain(t);
+  if(currentEffect==='heart')drawHearts(t);
+  if(currentEffect==='laser')drawLaser(lastHands);
+  // Keep graphics behind the person using the segmentation mask as a cut-out.
+  if(mask){ctx.globalCompositeOperation='destination-out';ctx.drawImage(mask,0,0,w,h)}
+  ctx.restore();
+ }else if(age<=0){currentEffect=''}
+ requestAnimationFrame(render);
+}
+async function start(){
+ try{
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});
+  video.srcObject=stream;await video.play();resize();
+  if(!hands){
+   hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+   hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.6,minTrackingConfidence:.55});
+   hands.onResults(r=>{
+    const arr=r.multiHandLandmarks||[];
+    if(arr.length){lastHands=arr;const found=chooseEffect(arr);
+     if(found){currentEffect=found;effectUntil=Date.now()+(found==='laser'?6000:6000);
+      statusEl.textContent=found==='storm'?'👎👎 Hujan + petir':found==='heart'?'🫶 Hujan cinta':'🤟🤟 Laser — bertahan 6 detik';}
+    }
+   });
+   segmenter=new SelfieSegmentation({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${f}`});
+   segmenter.setOptions({modelSelection:1});segmenter.onResults(r=>{mask=r.segmentationMask});
+  }
+  running=true;requestAnimationFrame(render);
+  async function loop(){if(!running)return;if(!busy){busy=true;try{await hands.send({image:video});await segmenter.send({image:video})}catch(e){}busy=false}requestAnimationFrame(loop)}loop();
+  statusEl.textContent='Kamera aktif: 👎👎 hujan petir · 🫶 hujan cinta · 🤟🤟 laser';
+ }catch(e){statusEl.textContent='Izinkan kamera dan buka halaman melalui browser yang mendukung kamera.'}
+}
+document.getElementById('start').onclick=start;
+document.getElementById('switch').onclick=()=>{facing=facing==='user'?'environment':'user';if(stream)start()};
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/selfie_segmentation.js"></script>
+<script>
+const video=document.getElementById('cam'), canvas=document.getElementById('fx'),ctx=canvas.getContext('2d');
+const statusEl=document.getElementById('status');
+let stream=null, facing='user', hands=null, segmenter=null, busy=false, lastHands=[], lastSeen=0, lastMask=null, running=false;
+function resize(){const r=document.getElementById('stage').getBoundingClientRect();canvas.width=Math.round(r.width*devicePixelRatio);canvas.height=Math.round(r.height*devicePixelRatio);ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0)}
+addEventListener('resize',resize);resize();
+function point(lm){return {x:lm.x*canvas.width/devicePixelRatio,y:lm.y*canvas.height/devicePixelRatio}}
+function drawLaser(list,alpha){
+ const w=canvas.width/devicePixelRatio,h=canvas.height/devicePixelRatio;
+ ctx.save();ctx.globalAlpha=alpha;
+ // glowing polygonal laser web connecting detected fingertips and palm points
+ for(const hand of list){
+  const ids=[4,8,12,16,20,0,5,9,13,17];
+  const pts=ids.map(i=>point(hand[i]));
+  ctx.lineJoin='round';ctx.lineCap='round';
+  ctx.shadowBlur=18;ctx.shadowColor='#38ffb3';ctx.strokeStyle='#45ffc2';ctx.lineWidth=2.5;
+  ctx.beginPath();ctx.moveTo(pts[0].x,pts[0].y);
+  for(let i=1;i<5;i++)ctx.lineTo(pts[i].x,pts[i].y);
+  ctx.closePath();ctx.stroke();
+  ctx.strokeStyle='#ffe85a';ctx.lineWidth=1.5;ctx.shadowColor='#ffe85a';
+  for(let i=0;i<5;i++){ctx.beginPath();ctx.moveTo(pts[i].x,pts[i].y);ctx.lineTo(pts[5+i].x,pts[5+i].y);ctx.stroke()}
+  // bright fingertip nodes and short laser rays
+  [4,8,12,16,20].forEach((id,j)=>{const p=point(hand[id]);ctx.fillStyle=j%2?'#fff27a':'#62ffe0';ctx.shadowBlur=22;ctx.beginPath();ctx.arc(p.x,p.y,4,0,Math.PI*2);ctx.fill()});
+ }
+ ctx.restore();
+}
+function composite(){
+ if(!running)return;
+ const w=canvas.width/devicePixelRatio,h=canvas.height/devicePixelRatio;
+ ctx.clearRect(0,0,w,h);
+ // segmentation mask keeps the neon effect behind the person
+ if(lastMask){
+  ctx.save();ctx.globalAlpha=.95;
+  ctx.drawImage(lastMask,0,0,w,h);
+  ctx.globalCompositeOperation='source-in';
+  ctx.fillStyle='#000';ctx.fillRect(0,0,w,h);
+  ctx.restore();
+  // redraw effect only where the person mask is absent
+  const effect=document.createElement('canvas');effect.width=canvas.width;effect.height=canvas.height;
+  const e=effect.getContext('2d');e.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+  e.drawImage(canvas,0,0,w,h);
+  ctx.clearRect(0,0,w,h);
+  ctx.save();ctx.globalCompositeOperation='destination-over';ctx.drawImage(video,0,0,w,h);ctx.restore();
+ }
+ const age=Date.now()-lastSeen;
+ if(lastHands.length && age<6000){
+  const fade=age>5200?Math.max(0,(6000-age)/800):1;
+  // draw on transparent overlay, then mask out the person if segmentation is available
+  const overlay=document.createElement('canvas');overlay.width=canvas.width;overlay.height=canvas.height;
+  const o=overlay.getContext('2d');o.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+  const old=ctx;ctx=o;drawLaser(lastHands,fade);ctx=old;
+  if(lastMask){
+   const mask=document.createElement('canvas');mask.width=canvas.width;mask.height=canvas.height;
+   const m=mask.getContext('2d');m.drawImage(lastMask,0,0,canvas.width,canvas.height);
+   const pixels=m.getImageData(0,0,mask.width,mask.height),d=pixels.data;
+   for(let i=0;i<d.length;i+=4){const a=d[i+3];d[i+3]=255-a}
+   m.putImageData(pixels,0,0);o.globalCompositeOperation='destination-in';o.drawImage(mask,0,0);o.globalCompositeOperation='source-over';
+  }
+  ctx.drawImage(overlay,0,0,w,h);
+ } else if(age>=6000){lastHands=[]}
+ requestAnimationFrame(composite);
+}
+async function start(){
+ try{
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720}},audio:false});
+  video.srcObject=stream;await video.play();resize();
+  if(!hands){
+   hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+   hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.55,minTrackingConfidence:.5});
+   hands.onResults(r=>{if(r.multiHandLandmarks&&r.multiHandLandmarks.length){lastHands=r.multiHandLandmarks;lastSeen=Date.now();statusEl.textContent='Tangan terdeteksi — laser aktif';}else{statusEl.textContent='Tangan tidak terdeteksi — efek bertahan 6 detik';}});
+   segmenter=new SelfieSegmentation({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation/${f}`});
+   segmenter.setOptions({modelSelection:1});
+   segmenter.onResults(r=>{lastMask=r.segmentationMask;});
+  }
+  running=true;requestAnimationFrame(composite);statusEl.textContent='Kamera aktif. Arahkan tangan ke kamera.';
+  async function loop(){if(!running)return;if(!busy){busy=true;try{await hands.send({image:video});await segmenter.send({image:video});}catch(e){}busy=false;}requestAnimationFrame(loop)}
+  loop();
+ }catch(e){statusEl.textContent='Kamera tidak bisa dibuka. Izinkan akses kamera dan buka file melalui browser HTTPS atau localhost.'}
+}
+document.getElementById('start').onclick=start;
+document.getElementById('switch').onclick=()=>{facing=facing==='user'?'environment':'user';if(stream)start()};
+</script>
+</body></html>
